@@ -1,0 +1,905 @@
+;; =============================================================================
+;; shaders/sim/edt.carp — 3-Pass Separable Exact 3D Solid EDT (160^3)
+;;                        & 64^3 (2.5m Brick) 2-Channel Media Safe-Leap EDT
+;; =============================================================================
+
+(def edt-helpers-wgsl "
+const EDT_INF: f32 = 1000000.0;
+
+fn positive_mod(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) { return r + m; }
+    return r;
+}
+
+fn get_win_min_u(cam_dir: vec4<f32>, cam_right: vec4<f32>, cam_up: vec4<f32>) -> vec3<i32> {
+    let cx = i32(round(cam_dir.w)) - 2;
+    let cy = i32(round(cam_right.w)) - 2;
+    let cz = i32(round(cam_up.w)) - 2;
+    return vec3<i32>(
+        positive_mod(cx, 5) * 32,
+        positive_mod(cy, 5) * 32,
+        positive_mod(cz, 5) * 32
+    );
+}
+")
+
+(defmodule EDTShaders
+  ;; Minimal default Uniforms struct for standalone 3D toroidal EDT users (`time` + toroidal window anchor `.w` coords)
+  (def minimal-uniforms-wgsl "
+struct Uniforms {
+    time: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+    cam_pos: vec4<f32>,
+    cam_dir: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+}
+")
+
+  (defn common-header [uniforms-wgsl]
+    (String.append uniforms-wgsl edt-helpers-wgsl))
+
+
+;; Pass 0 (Coalesced Solid Interface Seeder):
+;; @workgroup_size(64) across 4,096,000 unwrapped voxels (64,000 workgroups):
+;; Adjacent lanes 0..63 read contiguous X-major vec4<f32> cache lines & write scalar f32 d0^2!
+  (defn solid-seed [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       solid_in:     array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> edt_seed_out: array<f32>;
+@group(0) @binding(2) var<uniform>             u:            Uniforms;
+
+fn load_sol_y_seed(ux: i32, uy: i32, uz: i32, wm: vec3<i32>) -> f32 {
+    let wx = u32((wm.x + ux) % 160);
+    let wy = u32((wm.y + uy) % 160);
+    let wz = u32((wm.z + uz) % 160);
+    return solid_in[wx + wy * 160u + wz * 25600u].y;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let u_idx = global_id.x;
+    if (u_idx >= 4096000u) { return; }
+
+    let ux = i32(u_idx % 160u);
+    let uy = i32((u_idx / 160u) % 160u);
+    let uz = i32(u_idx / 25600u);
+    let wm = get_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
+
+    let yc = load_sol_y_seed(ux, uy, uz, wm);
+    let c_solid = yc <= 0.0;
+    var is_seed = false;
+    var min_d0: f32 = 1.0;
+
+    if (ux > 0) {
+        let yn = load_sol_y_seed(ux - 1, uy, uz, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+    if (ux < 159) {
+        let yn = load_sol_y_seed(ux + 1, uy, uz, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+    if (uy > 0) {
+        let yn = load_sol_y_seed(ux, uy - 1, uz, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+    if (uy < 159) {
+        let yn = load_sol_y_seed(ux, uy + 1, uz, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+    if (uz > 0) {
+        let yn = load_sol_y_seed(ux, uy, uz - 1, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+    if (uz < 159) {
+        let yn = load_sol_y_seed(ux, uy, uz + 1, wm);
+        if ((yn <= 0.0) != c_solid) {
+            is_seed = true;
+            min_d0 = min(min_d0, clamp(abs(yc) / max(abs(yc - yn), 0.0001), 0.0, 1.0));
+        }
+    }
+
+    edt_seed_out[u_idx] = select(EDT_INF, min_d0 * min_d0, is_seed);
+}
+"))
+
+;; Pass 1 (X): Polaris wave64 (@workgroup_size(64) = 8 lines x 8 cooperative helper lanes)
+;; Packed LDS: sh_f[1280] (f32) + sh_vz[1280] (u32: v_k | (z_int << 16)) + sh_k[8] = 10,272 B LDS!
+;; Dispatch: 3,200 workgroups (25,600 X-lines)
+  (defn solid-x [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       edt_seed_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> edt_x_out:   array<f32>;
+
+var<workgroup> sh_f:  array<f32, 1280>;
+var<workgroup> sh_vz: array<u32, 1280>;
+var<workgroup> sh_k:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 160u;
+    let row_base = gid * 160u;
+
+    if (gid < 25600u) {
+        for (var ux = lane; ux < 160u; ux = ux + 8u) {
+            sh_f[bf + ux] = edt_seed_in[row_base + ux];
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 25600u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 160; q = q + 1) {
+            let fq = sh_f[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 160);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) {
+                        z_new = 0;
+                        break;
+                    }
+                }
+                if (z_new < 160) {
+                    k = k + 1;
+                    sh_vz[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 25600u) {
+        let k = sh_k[line];
+        if (k < 0) {
+            for (var ux = lane; ux < 160u; ux = ux + 8u) {
+                edt_x_out[row_base + ux] = EDT_INF;
+            }
+        } else {
+            let k_u = u32(k);
+            for (var ux = lane; ux < 160u; ux = ux + 8u) {
+                let u_i = i32(ux);
+                var lo: u32 = 0u;
+                var hi: u32 = k_u;
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz[bf + mid] >> 16u) <= u_i) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1u;
+                    }
+                }
+                let vk = i32(sh_vz[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                edt_x_out[row_base + ux] = diff * diff + sh_f[bf + u32(vk)];
+            }
+        }
+    }
+}
+"))
+
+;; Pass 2 (Y): Polaris wave64 (@workgroup_size(64) = 8 lines x 8 helper lanes, 10,272 B LDS)
+;; Dispatch: 3,200 workgroups (25,600 Y-columns)
+  (defn solid-y [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       edt_x_in:   array<f32>;
+@group(0) @binding(1) var<storage, read_write> edt_xy_out: array<f32>;
+
+var<workgroup> sh_f:  array<f32, 1280>;
+var<workgroup> sh_vz: array<u32, 1280>;
+var<workgroup> sh_k:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 160u;
+    let ux   = gid % 160u;
+    let uz   = gid / 160u;
+    let col_base = ux + uz * 25600u;
+
+    if (gid < 25600u) {
+        for (var uy = lane; uy < 160u; uy = uy + 8u) {
+            sh_f[bf + uy] = edt_x_in[col_base + uy * 160u];
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 25600u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 160; q = q + 1) {
+            let fq = sh_f[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 160);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) {
+                        z_new = 0;
+                        break;
+                    }
+                }
+                if (z_new < 160) {
+                    k = k + 1;
+                    sh_vz[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 25600u) {
+        let k = sh_k[line];
+        if (k < 0) {
+            for (var uy = lane; uy < 160u; uy = uy + 8u) {
+                edt_xy_out[col_base + uy * 160u] = EDT_INF;
+            }
+        } else {
+            let k_u = u32(k);
+            for (var uy = lane; uy < 160u; uy = uy + 8u) {
+                let u_i = i32(uy);
+                var lo: u32 = 0u;
+                var hi: u32 = k_u;
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz[bf + mid] >> 16u) <= u_i) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1u;
+                    }
+                }
+                let vk = i32(sh_vz[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                edt_xy_out[col_base + uy * 160u] = diff * diff + sh_f[bf + u32(vk)];
+            }
+        }
+    }
+}
+"))
+
+;; Pass 3 (Z + Protected Sub-Voxel Surface Writeback with Static-Delta Skip):
+;; Polaris wave64 (@workgroup_size(64) = 8 lines x 8 helper lanes, 10,272 B LDS)
+;; Skips global RMW store whenever |sv.y - target_y| <= 0.05 (~85-95% write traffic cut!)
+  (defn solid-z [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       edt_xy_in:      array<f32>;
+@group(0) @binding(1) var<storage, read_write> solid_rw:       array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             u:              Uniforms;
+@group(0) @binding(3) var<storage, read_write> voxel_half_out: array<vec2<u32>>;
+
+fn write_edt_sol(idx: u32, v: vec4<f32>) {
+    solid_rw[idx] = v;
+    voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+var<workgroup> sh_f:  array<f32, 1280>;
+var<workgroup> sh_vz: array<u32, 1280>;
+var<workgroup> sh_k:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 160u;
+    let ux   = i32(gid % 160u);
+    let uy   = i32(gid / 160u);
+    let xy_base = u32(ux) + u32(uy) * 160u;
+    let wm = get_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
+    let wx = u32((wm.x + ux) % 160);
+    let wy = u32((wm.y + uy) % 160);
+
+    if (gid < 25600u) {
+        for (var uz = lane; uz < 160u; uz = uz + 8u) {
+            sh_f[bf + uz] = edt_xy_in[xy_base + uz * 25600u];
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 25600u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 160; q = q + 1) {
+            let fq = sh_f[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 160);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) {
+                        z_new = 0;
+                        break;
+                    }
+                }
+                if (z_new < 160) {
+                    k = k + 1;
+                    sh_vz[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 25600u) {
+        let k = sh_k[line];
+        if (k < 0) {
+            for (var uz = lane; uz < 160u; uz = uz + 8u) {
+                let wz = u32((wm.z + i32(uz)) % 160);
+                let s_idx = wx + wy * 160u + wz * 25600u;
+                let sv = solid_rw[s_idx];
+                let target_y = select(96.0, -96.0, sv.y <= 0.0);
+                if (abs(sv.y - target_y) > 0.05) {
+                    write_edt_sol(s_idx, vec4<f32>(sv.x, target_y, sv.z, sv.w));
+                }
+            }
+        } else {
+            let k_u = u32(k);
+            for (var uz = lane; uz < 160u; uz = uz + 8u) {
+                let u_i = i32(uz);
+                var lo: u32 = 0u;
+                var hi: u32 = k_u;
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz[bf + mid] >> 16u) <= u_i) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1u;
+                    }
+                }
+                let vk = i32(sh_vz[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                let d_edt = min(96.0, sqrt(max(0.0, diff * diff + sh_f[bf + u32(vk)])));
+                let wz = u32((wm.z + u_i) % 160);
+                let s_idx = wx + wy * 160u + wz * 25600u;
+                let sv = solid_rw[s_idx];
+                let y_orig = sv.y;
+                if (d_edt > 1.35 || abs(y_orig) > 1.65) {
+                    let target_y = select(1.0, -1.0, y_orig <= 0.0) * max(d_edt, 0.04);
+                    if (abs(y_orig - target_y) > 0.05) {
+                        write_edt_sol(s_idx, vec4<f32>(sv.x, target_y, sv.z, sv.w));
+                    }
+                }
+            }
+        }
+    }
+}
+"))
+
+;; =============================================================================
+;; 64^3 (2.5m Brick) 2-Channel Media Safe-Leap EDT (Polaris wave64 Optimized):
+;;   Dedicated @workgroup_size(64) Brick Seeder (4,096 wgs) with immediate early-exit
+;;   + @workgroup_size(64) (8 lines x 8 helper lanes, 8,256 B LDS, ZERO private arrays!)
+;; =============================================================================
+
+  (defn media-seed [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(1) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(2) var gas_texture:         texture_3d<f32>;
+@group(0) @binding(3) var<storage, read_write> media_seed_out: array<vec2<f32>>;
+@group(0) @binding(4) var<uniform>             u:              Uniforms;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let b_idx = global_id.x;
+    if (b_idx >= 262144u) { return; }
+
+    let dummy_ms = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x +
+                   textureLoad(liquid_texture, vec3<i32>(0), 0).x +
+                   textureLoad(gas_texture, vec3<i32>(0), 0).x;
+    if (dummy_ms < -999999.0) {
+        media_seed_out[b_idx] = vec2<f32>(0.0);
+        return;
+    }
+
+    let bx = i32(b_idx % 64u);
+    let by = i32((b_idx / 64u) % 64u);
+    let bz = i32(b_idx / 4096u);
+    let wm = get_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
+
+    let ux0 = (bx * 5 + 1) / 2;
+    let ux1 = ((bx + 1) * 5 + 1) / 2;
+    let uy0 = (by * 5 + 1) / 2;
+    let uy1 = ((by + 1) * 5 + 1) / 2;
+    let uz0 = (bz * 5 + 1) / 2;
+    let uz1 = ((bz + 1) * 5 + 1) / 2;
+
+    // 1-Tap Buried-Rock Brick Skip: if brick center SDF < -2.0m (> sqrt(3)*1.0m), entire 2.5m brick is solid rock!
+    let ip_c = (wm + vec3<i32>((ux0 + ux1) / 2, (uy0 + uy1) / 2, (uz0 + uz1) / 2)) % vec3<i32>(160);
+    if (textureLoad(solid_texture, ip_c, 0).g < -2.0) {
+        media_seed_out[b_idx] = vec2<f32>(EDT_INF, EDT_INF);
+        return;
+    }
+
+    var has_ls = false;
+    var has_gas = false;
+
+    for (var uz = uz0; uz < uz1; uz = uz + 1) {
+        if (has_ls && has_gas) { break; }
+        let wz = (wm.z + uz) % 160;
+        for (var uy = uy0; uy < uy1; uy = uy + 1) {
+            if (has_ls && has_gas) { break; }
+            let wy = (wm.y + uy) % 160;
+            for (var ux = ux0; ux < ux1; ux = ux + 1) {
+                let ip = vec3<i32>((wm.x + ux) % 160, wy, wz);
+                if (!has_ls) {
+                    let lv = textureLoad(liquid_texture, ip, 0);
+                    if (lv.g > 0.015) {
+                        has_ls = true;
+                    } else {
+                        let sv = textureLoad(solid_texture, ip, 0);
+                        if (sv.g > 0.0 && abs(sv.b) > 0.0020 && abs(sv.b) < 0.068 && abs(sv.r) < 0.01) {
+                            has_ls = true;
+                        }
+                    }
+                }
+                if (!has_gas) {
+                    if (textureLoad(gas_texture, ip, 0).g > 0.025) {
+                        has_gas = true;
+                    }
+                }
+                if (has_ls && has_gas) { break; }
+            }
+        }
+    }
+
+    media_seed_out[b_idx] = vec2<f32>(select(EDT_INF, 0.0, has_ls), select(EDT_INF, 0.0, has_gas));
+}
+"))
+
+  (defn media-x [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       media_seed_in: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> media_x_out:   array<vec2<f32>>;
+
+var<workgroup> sh_f0:  array<f32, 512>;
+var<workgroup> sh_f1:  array<f32, 512>;
+var<workgroup> sh_vz0: array<u32, 512>;
+var<workgroup> sh_vz1: array<u32, 512>;
+var<workgroup> sh_k0:  array<i32, 8>;
+var<workgroup> sh_k1:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 64u;
+    let row_base = gid * 64u;
+
+    if (gid < 4096u) {
+        for (var bx = lane; bx < 64u; bx = bx + 8u) {
+            let v = media_seed_in[row_base + bx];
+            sh_f0[bf + bx] = v.x;
+            sh_f1[bf + bx] = v.y;
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f0[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz0[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz0[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f0[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz0[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k0[line] = k;
+    } else if (lane == 1u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f1[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz1[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz1[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f1[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz1[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k1[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 4096u) {
+        let k0 = sh_k0[line];
+        let k1 = sh_k1[line];
+        for (var bx = lane; bx < 64u; bx = bx + 8u) {
+            let u_i = i32(bx);
+            var d2_0: f32 = EDT_INF;
+            if (k0 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k0);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz0[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz0[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_0 = diff * diff + sh_f0[bf + u32(vk)];
+            }
+            var d2_1: f32 = EDT_INF;
+            if (k1 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k1);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz1[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz1[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_1 = diff * diff + sh_f1[bf + u32(vk)];
+            }
+            media_x_out[row_base + bx] = vec2<f32>(d2_0, d2_1);
+        }
+    }
+}
+"))
+
+  (defn media-y [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       media_x_in:   array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> media_xy_out: array<vec2<f32>>;
+
+var<workgroup> sh_f0:  array<f32, 512>;
+var<workgroup> sh_f1:  array<f32, 512>;
+var<workgroup> sh_vz0: array<u32, 512>;
+var<workgroup> sh_vz1: array<u32, 512>;
+var<workgroup> sh_k0:  array<i32, 8>;
+var<workgroup> sh_k1:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 64u;
+    let bx   = gid % 64u;
+    let bz   = gid / 64u;
+    let col_base = bx + bz * 4096u;
+
+    if (gid < 4096u) {
+        for (var by = lane; by < 64u; by = by + 8u) {
+            let v = media_x_in[col_base + by * 64u];
+            sh_f0[bf + by] = v.x;
+            sh_f1[bf + by] = v.y;
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f0[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz0[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz0[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f0[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz0[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k0[line] = k;
+    } else if (lane == 1u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f1[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz1[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz1[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f1[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz1[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k1[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 4096u) {
+        let k0 = sh_k0[line];
+        let k1 = sh_k1[line];
+        for (var by = lane; by < 64u; by = by + 8u) {
+            let u_i = i32(by);
+            var d2_0: f32 = EDT_INF;
+            if (k0 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k0);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz0[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz0[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_0 = diff * diff + sh_f0[bf + u32(vk)];
+            }
+            var d2_1: f32 = EDT_INF;
+            if (k1 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k1);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz1[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz1[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_1 = diff * diff + sh_f1[bf + u32(vk)];
+            }
+            media_xy_out[col_base + by * 64u] = vec2<f32>(d2_0, d2_1);
+        }
+    }
+}
+"))
+
+  (defn media-z-pack [uniforms-wgsl]
+    (String.append &(EDTShaders.common-header uniforms-wgsl) "
+@group(0) @binding(0) var<storage, read>       media_xy_in:    array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> media_half_out: array<vec2<u32>>;
+
+var<workgroup> sh_f0:  array<f32, 512>;
+var<workgroup> sh_f1:  array<f32, 512>;
+var<workgroup> sh_vz0: array<u32, 512>;
+var<workgroup> sh_vz1: array<u32, 512>;
+var<workgroup> sh_k0:  array<i32, 8>;
+var<workgroup> sh_k1:  array<i32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x & 7u;
+    let line = local_id.x >> 3u;
+    let gid  = wg_id.x * 8u + line;
+    let bf   = line * 64u;
+    let bx   = gid % 64u;
+    let by   = gid / 64u;
+    let xy_base = bx + by * 64u;
+
+    if (gid < 4096u) {
+        for (var bz = lane; bz < 64u; bz = bz + 8u) {
+            let v = media_xy_in[xy_base + bz * 4096u];
+            sh_f0[bf + bz] = v.x;
+            sh_f1[bf + bz] = v.y;
+        }
+    }
+    workgroupBarrier();
+
+    if (lane == 0u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f0[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz0[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz0[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f0[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz0[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k0[line] = k;
+    } else if (lane == 1u && gid < 4096u) {
+        var k: i32 = -1;
+        for (var q: i32 = 0; q < 64; q = q + 1) {
+            let fq = sh_f1[bf + u32(q)];
+            if (fq >= EDT_INF) { continue; }
+            if (k < 0) {
+                k = 0;
+                sh_vz1[bf] = u32(q);
+            } else {
+                var z_new: i32 = 0;
+                loop {
+                    let vz = sh_vz1[bf + u32(k)];
+                    let vk = i32(vz & 0xFFFFu);
+                    let zk = i32(vz >> 16u);
+                    let fvk = sh_f1[bf + u32(vk)];
+                    let s = ((fq + f32(q * q)) - (fvk + f32(vk * vk))) / f32(2 * (q - vk));
+                    z_new = clamp(i32(ceil(s)), 0, 64);
+                    if (z_new > zk) { break; }
+                    k = k - 1;
+                    if (k < 0) { z_new = 0; break; }
+                }
+                if (z_new < 64) {
+                    k = k + 1;
+                    sh_vz1[bf + u32(k)] = u32(q) | (u32(z_new) << 16u);
+                }
+            }
+        }
+        sh_k1[line] = k;
+    }
+    workgroupBarrier();
+
+    if (gid < 4096u) {
+        let k0 = sh_k0[line];
+        let k1 = sh_k1[line];
+        for (var bz = lane; bz < 64u; bz = bz + 8u) {
+            let u_i = i32(bz);
+            var d2_0: f32 = EDT_INF;
+            if (k0 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k0);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz0[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz0[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_0 = diff * diff + sh_f0[bf + u32(vk)];
+            }
+            var d2_1: f32 = EDT_INF;
+            if (k1 >= 0) {
+                var lo: u32 = 0u;
+                var hi: u32 = u32(k1);
+                while (lo < hi) {
+                    let mid = (lo + hi + 1u) >> 1u;
+                    if (i32(sh_vz1[bf + mid] >> 16u) <= u_i) { lo = mid; } else { hi = mid - 1u; }
+                }
+                let vk = i32(sh_vz1[bf + lo] & 0xFFFFu);
+                let diff = f32(u_i - vk);
+                d2_1 = diff * diff + sh_f1[bf + u32(vk)];
+            }
+            let d_ls_safe  = select(max(0.0, sqrt(max(0.0, d2_0)) * 2.5 - 4.8), 160.0, d2_0 >= EDT_INF);
+            let d_gas_safe = select(max(0.0, sqrt(max(0.0, d2_1)) * 2.5 - 8.2), 160.0, d2_1 >= EDT_INF);
+            let d_any_safe = min(d_ls_safe, d_gas_safe);
+
+            let b_idx = xy_base + bz * 4096u;
+            let p0 = pack2x16float(vec2<f32>(d_any_safe, d_gas_safe));
+            let p1 = pack2x16float(vec2<f32>(d_ls_safe, 0.0));
+            media_half_out[b_idx] = vec2<u32>(p0, p1);
+        }
+    }
+}
+"))
+
+;; =============================================================================
+
+)
